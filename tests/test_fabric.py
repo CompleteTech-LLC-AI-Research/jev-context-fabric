@@ -158,28 +158,40 @@ class PagingTests(Base):
         self.assertEqual(out['removed'],0)
         self.assertEqual(self.core.status()['sources'],0)
         self.assertEqual(self.core.store.db.execute('SELECT count(*) FROM snapshots').fetchone()[0],0)
-    def test_default_prepare_does_not_remove(self):
-        m=self.messages();out=paging.prepare(self.core,'s','generic',m)
-        self.assertEqual(out['messages'],m);self.assertEqual(out['removed'],0)
     def test_unsupported_harness_reports_no_pruning(self):
         for harness in ['codex','claude-code','hermes','openclaw']:
             self.assertFalse(paging.plan(self.core,'s',harness,'goal')['supported'])
     def test_apply_requires_cli_enable(self):
         plan=self.plan()
         with self.assertRaises(PermissionError):paging.apply(self.core,plan['plan_id'])
-    def test_persisted_view_and_reset(self):
-        messages=self.messages();plan=self.plan(messages)
-        self.core.config['native_prune_enabled']=True
-        paging.apply(self.core,plan['plan_id']);save_config(self.home,{'native_prune_enabled':True})
-        c=Core(self.home,self.workspace)
-        try:
-            out=paging.prepare(c,'s','generic',messages)
-            self.assertGreater(out['removed'],0);self.assertFalse(out['native_compaction_called'])
-            self.assertIn(messages[0],out['messages']);self.assertIn(messages[1],out['messages'])
-            self.assertTrue(all(m in out['messages'] for m in messages[-8:]))
-            paging.reset(c,'s','generic')
-            self.assertEqual(paging.prepare(c,'s','generic',messages)['removed'],0)
-        finally:c.close()
+    def test_approved_view_persists_only_the_selected_occurrence_and_resets(self):
+        messages = self.messages()
+        messages[5] = dict(messages[2])
+        messages[-2] = dict(messages[2])
+        preview = paging.prepare(self.core, 's', 'generic', messages)
+        self.assertEqual(preview['messages'], messages)
+        self.assertEqual(preview['removed'], 0)
+        plan = paging.plan(self.core, 's', 'generic', 'authentication', 100)
+        self.assertEqual([candidate['index'] for candidate in plan['candidates']], [2])
+
+        self.core.config['native_prune_enabled'] = True
+        paging.apply(self.core, plan['plan_id'])
+        save_config(self.home, {'native_prune_enabled': True})
+        self.core.close()
+        self.core = Core(self.home, self.workspace)
+
+        applied = paging.prepare(self.core, 's', 'generic', messages)
+        self.assertEqual(applied['messages'], messages[:2] + messages[3:])
+        self.assertEqual(applied['removed'], 1)
+        self.assertFalse(applied['native_compaction_called'])
+        next_plan = paging.plan(self.core, 's', 'generic', 'authentication', 100)
+        self.assertTrue(next_plan['candidates'])
+        self.assertNotIn(2, [candidate['index'] for candidate in next_plan['candidates']])
+
+        paging.reset(self.core, 's', 'generic')
+        restored = paging.prepare(self.core, 's', 'generic', messages)
+        self.assertEqual(restored['removed'], 0)
+        self.assertEqual(restored['messages'], messages)
     def test_stale_plan_rejected(self):
         messages=self.messages();plan=self.plan(messages)
         paging.prepare(self.core,'s','generic',messages+[{'role':'user','content':'new'}])
@@ -192,14 +204,8 @@ class PagingTests(Base):
             {'role':'assistant','content':'Never discard this decision.'},
             {'role':'assistant','parts':[{'type':'image','url':'data:'}]}]
         m=protected+self.messages();p=self.plan(m)
+        self.assertTrue(p['candidates'])
         self.assertTrue(all(c['index']>=len(protected) for c in p['candidates']))
-    def test_duplicate_recent_text_not_removed(self):
-        m=self.messages();m[2]={'role':'assistant','content':'Repeated old narrative.'}
-        m[-2]=dict(m[2]);p=self.plan(m)
-        self.core.config['native_prune_enabled']=True;paging.apply(self.core,p['plan_id'])
-        out=paging.prepare(self.core,'s','generic',m)
-        self.assertIn(m[-2],out['messages'])
-        self.assertNotEqual(paging.message_key(m[2],2),paging.message_key(m[-2],len(m)-2))
     def test_pin_after_plan_reprotects_message(self):
         m=self.messages();p=self.plan(m)
         self.core.config['native_prune_enabled']=True;paging.apply(self.core,p['plan_id'])
@@ -211,11 +217,6 @@ class PagingTests(Base):
         m=[{'role':'user','content':'Only user text'}]
         p=self.plan(m);self.assertFalse(p['sufficient'])
         self.assertFalse(paging.apply(self.core,p['plan_id'])['native_compaction_called'])
-    def test_repeated_plan_skips_already_excluded(self):
-        m=self.messages();p=self.plan(m)
-        self.core.config['native_prune_enabled']=True;paging.apply(self.core,p['plan_id'])
-        second=paging.plan(self.core,'s','generic','authentication',100)
-        self.assertNotEqual(p['candidates'][0]['key'],second['candidates'][0]['key'])
 
 class HookTests(Base):
     def test_compact_bypasses_even_missing_workspace(self):
