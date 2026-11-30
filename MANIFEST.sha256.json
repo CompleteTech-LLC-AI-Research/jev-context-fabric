@@ -43,7 +43,7 @@
   "src/jev_context/provider.py": "a20767149e55eca7357ec3596a17bd2ad2db745080165b7360cc3446e8868ac0",
   "src/jev_context/store.py": "fa1a9eae92757d5020a06c76d717e9d1b47757ba07014796f643d4cdb32fcadb",
   "src/jev_context/util.py": "9cfc7945dc631478796f07c84325e56ff3531c5cf493ecdc0c8081ca7007fda4",
-  "tests/adapters.mjs": "45d1d87e565346369c286ceb9d2e79e8776f69b072d5738293d86304cbb06df2",
+  "tests/adapters.mjs": "60a1d8388492729a6cb43285bd5c634eb510fa123323897de3d8383a929cc41d",
   "tests/results/node-adapter-checks.txt": "0f296699c1ce16f1f383bb8053b713c0b3ed69d6b883509cb86c7866d111cea8",
   "tests/results/python-unittest.txt": "9211b96dc40459599b7771908b856892da601593fd8bb2df42a2c7e5dbd4a815",
   "tests/results/summary.json": "abf15eab2a4fc0bbe85a6b590d57e9f26ca7668e9f908eb08733f8b2456712ea",
