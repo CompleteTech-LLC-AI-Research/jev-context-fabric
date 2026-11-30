@@ -11,14 +11,14 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode=True
 sys.path[:0]=[str(ROOT/'src'),str(ROOT/'vendor')]
 from jev_context.core import Core
 from jev_context.config import DEFAULTS,save_config
-from jev_context.provider import TypeSafe,QUESTIONS,validate_answer,NoRedirect
+from jev_context.provider import TypeSafe,validate_answer,NoRedirect
 from jev_context.util import atomic_write,canonical
 from jev_context import paging
 from jev_context.hooks import run_hook
@@ -135,10 +135,13 @@ class CoreTests(Base):
         self.core.store.put_feature(source['ref'], {**feature, 'source_sha256': 'stale'})
         self.assertEqual(self.core.retrieve('decision')['evidence'], [])
     def test_retrieval_without_opt_in_never_opens_network(self):
-        self.core.capture('authentication evidence')
+        ref = self.core.capture('authentication evidence')['ref']
         with patch('urllib.request.build_opener') as opening:
-            result=self.core.retrieve('authentication',use_jev=True)
-            opening.assert_not_called();self.assertTrue(result['warnings'])
+            result = self.core.retrieve('authentication', use_jev=True)
+            opening.assert_not_called()
+        self.assertEqual(result['backend'], 'local-hybrid')
+        self.assertEqual([entry['ref'] for entry in result['evidence']], [ref])
+        self.assertTrue(result['warnings'])
     def test_api_cannot_apply_prune(self):
         with self.assertRaises(ValueError):self.core.dispatch('prune_apply',{'plan_id':'x'})
 
@@ -248,28 +251,47 @@ class HookTests(Base):
 class ProviderTests(unittest.TestCase):
     def config(self):return {**DEFAULTS,'backend':'typesafe','allow_remote':True}
     def response(self):
-        kinds=list(QUESTIONS['kind']['criteria'])
+        kinds = ('constraint', 'decision', 'failure', 'attempt', 'result', 'background')
         return {'model':'jev-1.13.0','answers':{'kind':{'type':'choice','choice':'constraint','confidence':.9,
             'probabilities':{k:1.0 if k=='constraint' else 0.0 for k in kinds}},
             'unresolved':{'type':'noul','noul':.2},'injection_signal':{'type':'noul','noul':.1}},'usage':{'input_tokens':12}}
     def call_mock(self,response,text='test'):
-        opener=MagicMock();opener.open.return_value.__enter__.return_value.read.return_value=json.dumps(response).encode()
-        with patch.dict(os.environ,{'TYPESAFE_API_KEY':'test-only-placeholder'}),patch('urllib.request.build_opener',return_value=opener):
-            result=TypeSafe(self.config()).classify(text)
-        return result,opener
+        with (
+            patch.dict(os.environ, {'TYPESAFE_API_KEY': 'test-only-placeholder'}, clear=True),
+            patch('urllib.request.build_opener') as opening,
+        ):
+            opener = opening.return_value
+            opener.open.return_value = io.BytesIO(json.dumps(response).encode('utf-8'))
+            result = TypeSafe(self.config()).classify(text)
+        return result, opener
     def test_request_matches_documented_contract(self):
-        result,opener=self.call_mock(self.response(),'password=do-not-send')
-        req=opener.open.call_args.args[0];body=json.loads(req.data)
-        self.assertEqual(req.full_url,'https://api.typesafe.ai/v1/systemone')
-        self.assertEqual(body['questions'],QUESTIONS);self.assertNotIn('do-not-send',body['state'])
-        self.assertEqual(result['answers']['kind']['probabilities'],self.response()['answers']['kind']['probabilities'])
-    def test_missing_consent_stops_before_network(self):
-        with patch('urllib.request.build_opener') as opener:
-            with self.assertRaises(PermissionError):TypeSafe(DEFAULTS).classify('source')
-            opener.assert_not_called()
-    def test_missing_key_stops_before_network(self):
-        with patch.dict(os.environ,{},clear=True):
-            with self.assertRaises(ValueError):TypeSafe(self.config()).classify('source')
+        response = self.response()
+        result, opener = self.call_mock(response, 'calibration notes password=do-not-send')
+        request = opener.open.call_args.args[0]
+        body = json.loads(request.data)
+        self.assertEqual(request.full_url, 'https://api.typesafe.ai/v1/systemone')
+        self.assertEqual(set(body['questions']), {'kind', 'unresolved', 'injection_signal'})
+        self.assertIn('calibration notes', body['state'])
+        self.assertNotIn('do-not-send', body['state'])
+        self.assertEqual(result['question_version'], 'semantic-memory-v1')
+        self.assertEqual(result['answers'], response['answers'])
+    def test_backend_consent_and_key_are_required_before_network(self):
+        enabled = self.config()
+        fake_key = {'TYPESAFE_API_KEY': 'test-only-placeholder'}
+        denied = (
+            ({**enabled, 'backend': 'local'}, fake_key, PermissionError, 'Remote inference is disabled'),
+            ({**enabled, 'allow_remote': False}, fake_key, PermissionError, 'Remote inference is disabled'),
+            (enabled, {}, ValueError, 'TYPESAFE_API_KEY'),
+        )
+        for config, env, error, message in denied:
+            with (
+                self.subTest(backend=config['backend'], consent=config['allow_remote'], has_key=bool(env)),
+                patch.dict(os.environ, env, clear=True),
+                patch('urllib.request.build_opener') as opener,
+            ):
+                with self.assertRaisesRegex(error, message):
+                    TypeSafe(config).classify('source')
+                opener.assert_not_called()
     def test_bad_noul_rejected(self):
         for value in [True,-1,1.1,float('nan'),'0.2']:
             with self.assertRaises(ValueError):validate_answer({'type':'noul','noul':value},'noul')

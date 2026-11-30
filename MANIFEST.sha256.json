@@ -49,7 +49,7 @@
   "tests/results/summary.json": "abf15eab2a4fc0bbe85a6b590d57e9f26ca7668e9f908eb08733f8b2456712ea",
   "tests/test_bus.py": "49d16153708723e5e1bc7c49a6e03ee785359910a35dc9f142543a28243986ff",
   "tests/test_bus_integration.py": "be25bea3942fc8665c95e8d85a90b32bb981008e61b660a9db19832af1e2c356",
-  "tests/test_fabric.py": "9a63c20b99790475930e2e01e7458795c81a53167387f5ebdb3fe1d9dab6fd17",
+  "tests/test_fabric.py": "4fff820b31bd3131c5907c66930e5a37a6205a53320360b3647e5adf22bf3484",
   "vendor/json5/__init__.py": "2dae24fdff20bfaea84111df4ce4999b2d111afcd81428e5d5ecc02c8f968e75",
   "vendor/json5/__main__.py": "cac1e2cf01a09a901477f1a4a25423882c10d905b98e3095f36cd071ed98a981",
   "vendor/json5/host.py": "233bd2a40904d8d25bd35bd5cb868dd8847bb6e3a3695916c3808de0952b9dc4",
