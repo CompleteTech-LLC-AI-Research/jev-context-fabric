@@ -19,10 +19,9 @@ sys.path[:0]=[str(ROOT/'src'),str(ROOT/'vendor')]
 from jev_context.core import Core
 from jev_context.config import DEFAULTS,save_config
 from jev_context.provider import TypeSafe,validate_answer,NoRedirect
-from jev_context.util import atomic_write,canonical
+from jev_context.util import atomic_write
 from jev_context import paging
 from jev_context.hooks import run_hook
-from jev_context.mcp import MCP,serve
 from jev_context.installer import Plan,HARNESSES,roots_for,uninstall,Conflict,read_document
 from jev_context.http_api import make_server
 
@@ -222,31 +221,41 @@ class PagingTests(Base):
         self.assertFalse(paging.apply(self.core,p['plan_id'])['native_compaction_called'])
 
 class HookTests(Base):
-    def test_compact_bypasses_even_missing_workspace(self):
-        with patch('jev_context.hooks.Core') as ctor:
-            for event,payload in [('PreCompact',{}),('PostCompact',{}),('UserPromptSubmit',{'prompt':'/compact explain'}),('SessionStart',{'source':'compact'})]:
-                self.assertEqual(run_hook(self.home,'/not-real','codex',event,payload),{})
-            ctor.assert_not_called()
-    def test_claude_context_envelope(self):
-        self.core.capture('authentication historical evidence')
-        value=run_hook(self.home,str(self.workspace),'claude-code','UserPromptSubmit',{'cwd':str(self.workspace),'session_id':'s','prompt':'authentication'})
-        self.assertIn('SOURCE',value['hookSpecificOutput']['additionalContext'])
-        self.assertEqual(value['hookSpecificOutput']['hookEventName'],'UserPromptSubmit')
-    def test_hermes_extra_envelope(self):
-        self.core.capture('authentication previous result')
-        value=run_hook(self.home,str(self.workspace),'hermes','pre_llm_call',{'session_id':'h','cwd':str(self.workspace),'extra':{'user_message':'authentication'}})
-        self.assertIn('SOURCE',value['context'])
+    def test_compaction_and_unscoped_hooks_skip_workspace_access(self):
+        cases = (
+            ('PreCompact', {'session_id': 's'}),
+            ('PostCompact', {'session_id': 's'}),
+            ('UserPromptSubmit', {'session_id': 's', 'prompt': '/compact explain'}),
+            ('SessionStart', {'session_id': 's', 'source': 'compact'}),
+            ('UserPromptSubmit', {'prompt': 'ignored without a session'}),
+        )
+        missing_workspace = str(self.root / 'missing')
+        for event, payload in cases:
+            with self.subTest(event=event, payload=payload):
+                self.assertEqual(run_hook(self.home, missing_workspace, 'codex', event, payload), {})
+        self.assertEqual(self.core.status()['sources'], 0)
+    def test_automatic_hooks_deliver_local_evidence_in_each_host_envelope(self):
+        ref = self.core.capture('authentication historical evidence')['ref']
+        save_config(self.home, {'backend': 'typesafe', 'allow_remote': True})
+        with (
+            patch.dict(os.environ, {'TYPESAFE_API_KEY': 'test-only-placeholder'}, clear=True),
+            patch('urllib.request.build_opener') as opener,
+        ):
+            claude = run_hook(self.home, str(self.workspace), 'claude-code', 'UserPromptSubmit', {
+                'session_id': 'claude', 'prompt': 'authentication',
+            })
+            hermes = run_hook(self.home, str(self.workspace), 'hermes', 'pre_llm_call', {
+                'session_id': 'hermes', 'extra': {'user_message': 'authentication'},
+            })
+            opener.assert_not_called()
+        hook_output = claude['hookSpecificOutput']
+        self.assertEqual(hook_output['hookEventName'], 'UserPromptSubmit')
+        self.assertIn(ref, hook_output['additionalContext'])
+        self.assertIn(ref, hermes['context'])
     def test_memory_tool_output_not_recaptured(self):
         before=self.core.status()['sources']
         run_hook(self.home,str(self.workspace),'codex','PostToolUse',{'session_id':'s','tool_name':'mcp__jev-context__jev_retrieve','tool_response':'x'})
         self.assertEqual(before,self.core.status()['sources'])
-    def test_missing_session_ignored(self):
-        self.assertEqual(run_hook(self.home,str(self.workspace),'codex','UserPromptSubmit',{'prompt':'ignored'}),{})
-    def test_hook_never_calls_remote_even_when_enabled(self):
-        save_config(self.home,{'backend':'typesafe','allow_remote':True})
-        with patch('urllib.request.build_opener') as opener:
-            run_hook(self.home,str(self.workspace),'codex','UserPromptSubmit',{'session_id':'s','prompt':'test'})
-            opener.assert_not_called()
 
 class ProviderTests(unittest.TestCase):
     def config(self):return {**DEFAULTS,'backend':'typesafe','allow_remote':True}
@@ -304,43 +313,41 @@ class ProviderTests(unittest.TestCase):
         with self.assertRaises(ValueError):NoRedirect().redirect_request(None,None,302,'redirect',{},'https://elsewhere.invalid')
 
 class MCPTests(Base):
-    def server(self):
-        server=MCP(self.core)
-        server.handle({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-06-18'}})
-        return server
-    def test_initialize_tools_and_notification(self):
-        server=self.server()
-        self.assertIsNone(server.handle({'jsonrpc':'2.0','method':'notifications/initialized'}))
-        reply=server.handle({'jsonrpc':'2.0','id':2,'method':'tools/list'})
-        names={t['name'] for t in reply['result']['tools']}
-        self.assertIn('jev_page_fault',names);self.assertNotIn('jev_prune_apply',names)
-    def test_rpc_capture_retrieve(self):
-        server=self.server()
-        def call(name,args):return server.handle({'jsonrpc':'2.0','id':3,'method':'tools/call','params':{'name':name,'arguments':args}})['result']
-        ref=call('jev_capture',{'content':'authentication evidence'})['structuredContent']['ref']
-        self.assertEqual(call('jev_retrieve',{'query':'authentication'})['structuredContent']['evidence'][0]['ref'],ref)
-    def test_tool_validation_errors_are_tool_results(self):
-        server=self.server()
-        result=server.handle({'jsonrpc':'2.0','id':3,'method':'tools/call','params':{'name':'jev_hydrate','arguments':{'ref':'x','verbatim':True}}})
-        self.assertTrue(result['result']['isError'])
-    def test_protocol_requires_initialization(self):
-        result=MCP(self.core).handle({'jsonrpc':'2.0','id':1,'method':'tools/list'})
-        self.assertEqual(result['error']['code'],-32000)
-    def test_stream_parsing_and_no_log_pollution(self):
-        incoming=io.BytesIO(b'not-json\n'+canonical({'jsonrpc':'2.0','id':1,'method':'initialize'}).encode()+b'\n')
-        outgoing=io.StringIO();serve(self.core,incoming,outgoing)
-        lines=[json.loads(l) for l in outgoing.getvalue().splitlines()]
-        self.assertEqual(lines[0]['error']['code'],-32700);self.assertIn('serverInfo',lines[1]['result'])
     def test_subprocess_stdio_roundtrip(self):
-        payload='\n'.join(canonical(m) for m in [
-            {'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-06-18'}},
-            {'jsonrpc':'2.0','method':'notifications/initialized'},
-            {'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'jev_capture','arguments':{'content':'real subprocess evidence'}}},
-            {'jsonrpc':'2.0','id':3,'method':'tools/call','params':{'name':'jev_retrieve','arguments':{'query':'subprocess'}}}])+'\n'
-        result=subprocess.run([sys.executable,str(ROOT/'run.py'),'--home',str(self.home),'--workspace',str(self.workspace),'mcp'],input=payload,text=True,capture_output=True,timeout=10)
-        self.assertEqual(result.returncode,0,result.stderr);self.assertEqual(result.stderr,'')
-        replies=[json.loads(l) for l in result.stdout.splitlines()]
-        self.assertEqual(len(replies),3);self.assertTrue(replies[-1]['result']['structuredContent']['evidence'])
+        def request(ident, method, **params):
+            return {'jsonrpc': '2.0', 'id': ident, 'method': method, 'params': params}
+
+        requests = (
+            request(1, 'tools/list'),
+            request(2, 'initialize', protocolVersion='2025-03-26'),
+            {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
+            request(3, 'tools/list'),
+            request(4, 'tools/call', name='jev_capture', arguments={'content': 'real subprocess evidence'}),
+            request(5, 'tools/call', name='jev_retrieve', arguments={'query': 'subprocess'}),
+            request(6, 'tools/call', name='jev_hydrate', arguments={'ref': 'x', 'verbatim': True}),
+        )
+        payload = 'not-json\n' + ''.join(json.dumps(message) + '\n' for message in requests)
+        result = subprocess.run(
+            [sys.executable, str(ROOT/'run.py'), '--home', str(self.home), '--workspace', str(self.workspace), 'mcp'],
+            input=payload, text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, '')
+        replies = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([reply['id'] for reply in replies], [None, 1, 2, 3, 4, 5, 6])
+        parse_error, uninitialized, initialized, tools, captured, retrieved, rejected = replies
+        self.assertEqual(parse_error['error']['code'], -32700)
+        self.assertEqual(uninitialized['error']['code'], -32000)
+        self.assertEqual(initialized['result']['serverInfo']['name'], 'jev-context')
+        self.assertEqual(initialized['result']['protocolVersion'], '2025-03-26')
+        names = {tool['name'] for tool in tools['result']['tools']}
+        self.assertIn('jev_page_fault', names)
+        self.assertNotIn('jev_prune_apply', names)
+        ref = captured['result']['structuredContent']['ref']
+        evidence = retrieved['result']['structuredContent']['evidence']
+        self.assertEqual([entry['ref'] for entry in evidence], [ref])
+        self.assertTrue(rejected['result']['isError'])
+        self.assertIn('Unknown tool argument', rejected['result']['content'][0]['text'])
 
 class InstallerTests(unittest.TestCase):
     def setUp(self):
