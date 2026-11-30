@@ -1,6 +1,6 @@
 {
   "LICENSE": "9e92c79faa631a74c1be2001f0d5098e635218e0f89df6d27a2fe35eb2a411b8",
-  "README.md": "525d35352f6b85ac47bf7a7989e16369feb9580594ce0aa5b4c498f8cb162e46",
+  "README.md": "e7779646f27d6e9058f14f71cb2ebdcc6525bf13462992abaa4830cf6d355010",
   "SETUP_PROMPT.md": "2c5717e950382902728f5549f92e622be20b8bf9d9c65afc40bda259afa9609e",
   "TEST_REPORT.md": "1bdedea6e3b10a06ca3e049e4168c1029f9fdc1ef0727e83ca11696558ee5d73",
   "THIRD_PARTY_NOTICES.json": "84a601843f50872f9fefebb0f6723b3b89285aefd1c97e107e92c0f9e1925073",
@@ -47,8 +47,8 @@
   "tests/results/node-adapter-checks.txt": "0f296699c1ce16f1f383bb8053b713c0b3ed69d6b883509cb86c7866d111cea8",
   "tests/results/python-unittest.txt": "9211b96dc40459599b7771908b856892da601593fd8bb2df42a2c7e5dbd4a815",
   "tests/results/summary.json": "abf15eab2a4fc0bbe85a6b590d57e9f26ca7668e9f908eb08733f8b2456712ea",
-  "tests/test_bus.py": "c7e776e159f270514c025c9fa7006d275c8af3e233737cef0b7cdfa8203a20b9",
-  "tests/test_bus_integration.py": "e0d1d6a2c48f5cf58d740c37518ca16c65674c9dff67c1847ea677270bcdda25",
+  "tests/test_bus.py": "49d16153708723e5e1bc7c49a6e03ee785359910a35dc9f142543a28243986ff",
+  "tests/test_bus_integration.py": "be25bea3942fc8665c95e8d85a90b32bb981008e61b660a9db19832af1e2c356",
   "tests/test_fabric.py": "03f640696d467beb2b194e41e2cf5eb0fc9a5384cf05f88776e6e8652b119c04",
   "vendor/json5/__init__.py": "2dae24fdff20bfaea84111df4ce4999b2d111afcd81428e5d5ecc02c8f968e75",
   "vendor/json5/__main__.py": "cac1e2cf01a09a901477f1a4a25423882c10d905b98e3095f36cd071ed98a981",

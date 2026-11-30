@@ -9,8 +9,10 @@ stage compose in one chain without destroying each other's work.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -20,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from jev_context import bus  # noqa: E402
-from jev_context.paging import message_key  # noqa: E402
+from jev_context.core import Core  # noqa: E402
 
 
 def find_prune_kit() -> Path | None:
@@ -51,6 +53,7 @@ class CrossPackageChainTests(unittest.TestCase):
         self.workspace.mkdir()
         self.state = self.work / "state"
         self.state.mkdir()
+        self.fabric_home = self.work / "fabric-home"
         self.previous = os.environ.get("JEV_BUS_HOME")
         os.environ["JEV_BUS_HOME"] = str(self.work / "bus")
         self.addCleanup(self.restore)
@@ -84,7 +87,7 @@ class CrossPackageChainTests(unittest.TestCase):
             "name": "jev-context.view", "priority": 200,
             "claims": ["assistant-prose", "message-remove", "system-append"], "hosts": ["*"],
             "transport": {"kind": "subprocess-json", "argv": [
-                sys.executable, str(ROOT / "run.py"), "--home", str(self.work / "fabric-home"),
+                sys.executable, str(ROOT / "run.py"), "--home", str(self.fabric_home),
                 "--workspace", "{workspace}", "bus-stage"]},
         }], {"opencode": {"rank": bus.carrier_rank("jev-context-fabric", "opencode"), "api": "v1"}})
 
@@ -98,40 +101,46 @@ class CrossPackageChainTests(unittest.TestCase):
         self.assertEqual(bus.carrier_of("pi"), "jev-prune-kit")
         self.assertEqual(bus.carrier_of("hermes"), "jev-prune-kit")
 
-    def test_both_real_stages_run_in_priority_order(self):
-        self.assertEqual([s["name"] for s in bus.stages_for("opencode")],
-                         ["jev-prune.dedup@opencode", "jev-context.view"])
+    def test_dedup_and_approved_prose_view_compose(self):
+        original = copy.deepcopy(self.messages)
+        core = Core(self.fabric_home, self.workspace)
+        try:
+            context = {"session": "s1", "harness": "opencode-v1"}
+            core.dispatch("prepare", {**context, "messages": self.messages})
+            plan = core.dispatch("prune_plan", {**context, "goal": "fixture task", "target_chars": 1})
+        finally:
+            core.close()
+        candidate, = plan["candidates"]
+        approved_index = candidate["index"]
+        self.assertNotIn(approved_index, (2, 4))
+        approval = subprocess.run(
+            [sys.executable, str(ROOT / "run.py"), "--home", str(self.fabric_home),
+             "--workspace", str(self.workspace), "prune-apply", plan["plan_id"], "--enable-native"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(approval.returncode, 0, approval.stderr)
+        self.assertTrue(json.loads(approval.stdout)["applied"])
 
-    def test_dedup_substitutes_a_duplicate_body_without_changing_length(self):
         out, notes, _ = self.run_chain()
-        self.assertEqual(len(out), len(self.messages))
-        text = self.fixtures.TEXT
-        self.assertNotIn(text, json.dumps(out[2]), "the older duplicate read body must be gone")
-        self.assertIn(text, json.dumps(out[4]), "the retained copy must keep its full text")
-        self.assertTrue(any(n.get("action", "").startswith("duplicate read") for n in notes))
-
-    def test_neither_stage_reports_a_failure(self):
-        _, notes, _ = self.run_chain()
-        unexpected = [n for n in notes if n.get("action") in ("passthrough", "chain-refused", "skipped")
-                      and "no approved" not in n.get("detail", "")]
-        self.assertEqual(unexpected, [], f"a stage failed open: {unexpected}")
-
-    def test_upstream_dedup_does_not_rekey_the_prose_the_other_stage_owns(self):
-        # The whole reason dedup is ordered first. If this breaks, every approved active
-        # view silently stops applying the moment a read is deduplicated.
-        out, _, _ = self.run_chain()
-        before = [message_key(m, i) for i, m in enumerate(self.messages)]
-        after = [message_key(m, i) for i, m in enumerate(out)]
-        prose = [i for i, m in enumerate(self.messages)
-                 if m.get("info", {}).get("role") == "assistant" and m["parts"][0].get("type") == "text"]
-        self.assertGreater(len(prose), 0)
-        for i in prose:
-            self.assertEqual(before[i], after[i], f"prose message {i} was re-keyed by dedup")
-        self.assertTrue(any(before[i] != after[i] for i in range(len(before))),
-                        "dedup must actually have changed something")
+        remaining_indices = [i for i in range(len(original)) if i != approved_index]
+        self.assertEqual(len(out), len(remaining_indices))
+        earlier_result = out[remaining_indices.index(2)]
+        output = earlier_result["parts"][0]["state"]["output"]
+        self.assertNotIn(self.fixtures.TEXT, output)
+        expected = copy.deepcopy(original)
+        expected[2]["parts"][0]["state"]["output"] = output
+        del expected[approved_index]
+        self.assertEqual(out, expected)
+        self.assertEqual(self.messages, original)
+        self.assertEqual(
+            [(note["stage"], note["action"]) for note in notes if note["action"] != "evidence appended"],
+            [("jev-prune.dedup@opencode", "duplicate read bodies substituted"),
+             ("jev-context.view", "assistant-prose removed")],
+        )
 
     def test_evidence_is_appended_only_when_the_carrier_accepts_it(self):
         _, _, appends = self.run_chain()
+        self.assertTrue(appends)
         self.assertTrue(all(a.startswith("[JEV_CONTEXT_EVIDENCE_V1]") for a in appends))
         _, _, none = self.run_chain(accepts_system_append=False)
         self.assertEqual(none, [], "a stage must not return an append the carrier refused")

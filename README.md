@@ -392,7 +392,7 @@ Alternative roots — `--home`, `--prefix`, `CODEX_HOME`, `HERMES_HOME`, `OPENCL
 Not one of the eight? `generic-mcp.json` is generated in the installed home with real interpreter and runner paths. Merge its MCP entry into your client after verifying that client's schema — no universal config format is assumed beyond the eight explicit installers.
 
 ```bash
-python3 -m unittest discover -s tests -v   # 109 Python tests
+python3 -m unittest discover -s tests -v   # Set JEV_PRUNE_KIT for cross-package tests
 node tests/adapters.mjs                    # 19 mock-host adapter checks
 python3 examples/demo.py                   # capture → retrieve → prune, in a temp dir
 python3 verify_release.py                  # manifest integrity
