@@ -338,20 +338,40 @@ class InstallerTests(unittest.TestCase):
     def test_plan_dry_run_has_no_writes(self):
         result=self.plan().preview();self.assertEqual(len(result['harnesses']),8)
         self.assertEqual(list(self.home.iterdir()),[])
-    def test_install_all_and_repeat_idempotent(self):
-        first=self.plan().commit();self.assertGreater(first['changed_files'],30)
-        self.assertEqual(self.plan().commit()['changed_files'],0)
-        self.assertTrue((self.roots['opencode']/'plugins/jev-context.js').exists())
-    def test_merge_existing_json_toml_yaml(self):
-        originals={self.home/'.claude.json':'{"custom":42,"mcpServers":{"other":{"command":"other"}}}',
-                   self.roots['codex']/'config.toml':'# keep this comment\nmodel = "existing-model"\n',
-                   self.roots['hermes']/'config.yaml':'# keep YAML comment\nmodel: existing-model\n'}
-        for p,text in originals.items():p.parent.mkdir(parents=True,exist_ok=True);p.write_text(text)
-        self.plan().commit()
-        self.assertEqual(read_document(self.home/'.claude.json')['custom'],42)
-        self.assertIn('other',read_document(self.home/'.claude.json')['mcpServers'])
-        self.assertIn('# keep this comment',(self.roots['codex']/'config.toml').read_text())
-        self.assertIn('# keep YAML comment',(self.roots['hermes']/'config.yaml').read_text())
+    def test_install_and_uninstall_preserve_user_configuration(self):
+        claude = self.home / '.claude.json'
+        codex = self.roots['codex'] / 'config.toml'
+        hermes = self.roots['hermes'] / 'config.yaml'
+        wrapper = self.roots['opencode'] / 'plugins/jev-context.js'
+        originals = {
+            claude: b'{ "custom": 42, "mcpServers": {"other": {"command": "other"}} }\r\n',
+            codex: b'# keep this comment\nmodel = "existing-model"\n',
+            hermes: b'# keep YAML comment\nmodel: existing-model\n',
+        }
+        for path, content in originals.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+
+        self.assertTrue(self.plan().commit()['installed'])
+        claude_config = read_document(claude)
+        self.assertEqual(claude_config['custom'], 42)
+        self.assertEqual(set(claude_config['mcpServers']), {'other', 'jev-context'})
+        self.assertEqual(claude_config['mcpServers']['other'], {'command': 'other'})
+        self.assertEqual(read_document(codex)['model'], 'existing-model')
+        self.assertIn('# keep this comment', codex.read_text())
+        self.assertEqual(read_document(hermes)['model'], 'existing-model')
+        self.assertIn('# keep YAML comment', hermes.read_text())
+        installed = {path: path.read_bytes() for path in (*originals, wrapper)}
+        self.assertEqual(self.plan().commit()['changed_files'], 0)
+        self.assertEqual({path: path.read_bytes() for path in installed}, installed)
+
+        for _ in range(2):
+            self.assertTrue(uninstall(self.prefix)['uninstalled'])
+            self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+            self.assertFalse(wrapper.exists())
+            self.assertTrue((self.prefix / 'runner.py').is_file())
+        self.assertTrue(self.plan().commit()['installed'])
+        self.assertEqual({path: path.read_bytes() for path in installed}, installed)
     def test_existing_permission_disables_preserved(self):
         paths={self.roots['claude-code']/'settings.json':'{"disableAllHooks":true}',
                self.roots['codex']/'config.toml':'[features]\nhooks = false\n',
@@ -382,31 +402,31 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse((self.prefix/'runner.py').exists())
         self.assertFalse((self.prefix/'.installer.lock').exists())
     def test_ordinary_write_failure_rolls_back(self):
-        p=self.plan();target=self.home/'.claude.json'
-        real=atomic_write
-        def fail(path,data,mode=0o600):
-            if path==target:raise OSError('injected write error')
-            return real(path,data,mode)
-        with patch('jev_context.installer.atomic_write',side_effect=fail):
-            with self.assertRaises(OSError):p.commit()
-        self.assertFalse((self.prefix/'runner.py').exists())
-        self.assertFalse((self.prefix/'.installer.lock').exists())
-    def test_uninstall_restores_exact_original_and_loader(self):
-        original=b'{ "keep" : true }\r\n';p=self.home/'.claude.json';p.write_bytes(original)
-        self.plan().commit();result=uninstall(self.prefix)
-        self.assertTrue(result['uninstalled']);self.assertEqual(p.read_bytes(),original)
-        self.assertFalse((self.roots['opencode']/'plugins/jev-context.js').exists())
-        self.assertTrue((self.prefix/'runner.py').exists())
+        config = self.home / '.claude.json'
+        original = b'{ "keep": true }\r\n'
+        config.write_bytes(original)
+        plan = self.plan(['claude-code'])
+        target = self.roots['claude-code'] / 'settings.json'
+
+        def fail(path, data, mode=0o600):
+            if path == target:
+                self.assertIn('jev-context', read_document(config)['mcpServers'])
+                raise OSError('injected write error')
+            return atomic_write(path, data, mode)
+
+        with patch('jev_context.installer.atomic_write', side_effect=fail):
+            with self.assertRaisesRegex(OSError, 'injected write error'):
+                plan.commit()
+        self.assertEqual(config.read_bytes(), original)
+        self.assertFalse((self.prefix / 'runner.py').exists())
+        self.assertFalse((self.prefix / 'install-receipt.json').exists())
+        self.assertFalse((self.prefix / '.installer.lock').exists())
     def test_uninstall_dry_run_and_modified_conflict(self):
         self.plan().commit();p=self.home/'.claude.json';p.write_text('{"user-changed":true}')
         result=uninstall(self.prefix,True);self.assertFalse(result['uninstalled'])
         self.assertTrue((self.roots['opencode']/'plugins/jev-context.js').exists())
         result=uninstall(self.prefix);self.assertFalse(result['uninstalled'])
         self.assertEqual(p.read_text(),'{"user-changed":true}')
-    def test_repeat_uninstall_then_reinstall(self):
-        self.plan().commit();self.assertTrue(uninstall(self.prefix)['uninstalled'])
-        self.assertTrue(uninstall(self.prefix)['uninstalled'])
-        self.assertTrue(self.plan().commit()['installed'])
     def test_v2_uses_plural_plugins(self):
         self.plan(['opencode'],api='v2').commit()
         doc=read_document(self.roots['opencode']/'opencode.json')
