@@ -1,11 +1,10 @@
 """Offline unit/integration tests. No live harness binary or model credential required."""
 from __future__ import annotations
-import copy
+import hashlib
 import http.client
 import io
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,9 +17,9 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode=True
 sys.path[:0]=[str(ROOT/'src'),str(ROOT/'vendor')]
 from jev_context.core import Core
-from jev_context.config import DEFAULTS,save_config,load_config
+from jev_context.config import DEFAULTS,save_config
 from jev_context.provider import TypeSafe,QUESTIONS,validate_answer,NoRedirect
-from jev_context.util import digest,redact,atomic_write,canonical
+from jev_context.util import atomic_write,canonical
 from jev_context import paging
 from jev_context.hooks import run_hook
 from jev_context.mcp import MCP,serve
@@ -38,26 +37,31 @@ class Base(unittest.TestCase):
         self.addCleanup(lambda:self.core.close())
 
 class CoreTests(Base):
-    def test_capture_roundtrip_unicode_and_newlines(self):
-        text='alpha\r\n日本語 Δ café\nfinal'
-        record=self.core.capture(text)
-        self.assertEqual(self.core.hydrate(record['ref'],verbatim=True)['text'],text)
-        self.assertEqual(record['sha256'],digest(text))
-    def test_dedup_same_source(self):
-        a=self.core.capture('same');b=self.core.capture('same')
-        self.assertEqual(a['ref'],b['ref']);self.assertTrue(b['duplicate'])
-        self.assertEqual(self.core.status()['sources'],1)
-    def test_changed_source_new_identity(self):
-        self.assertNotEqual(self.core.capture('a')['ref'],self.core.capture('b')['ref'])
-    def test_session_identity_distinguishes_sources(self):
-        self.assertNotEqual(self.core.capture('a',session='1')['ref'],self.core.capture('a',session='2')['ref'])
+    def test_capture_identity_and_content_survive_reopening(self):
+        text = 'alpha\r\n日本語 Δ café\nfinal'
+        source = self.core.capture(text, session='first')
+        duplicate = self.core.capture(text, session='first')
+        self.assertTrue(duplicate['duplicate'])
+        self.assertEqual(duplicate['ref'], source['ref'])
+        changed = self.core.capture(text + '\nnew line', session='first')
+        separate = self.core.capture(text, session='second')
+        self.assertEqual(len({source['ref'], changed['ref'], separate['ref']}), 3)
+        self.assertEqual(source['sha256'], hashlib.sha256(text.encode('utf-8')).hexdigest())
+
+        self.core.close()
+        self.core = Core(self.home, self.workspace)
+        self.assertEqual(self.core.status()['sources'], 3)
+        self.assertEqual(self.core.hydrate(source['ref'], verbatim=True)['text'], text)
     def test_workspace_isolation(self):
         ref=self.core.capture('private-workspace-evidence')['ref']
         other=self.root/'other';other.mkdir()
         c=Core(self.home,other)
         try:
+            other_ref = c.capture('unrelated source in a second workspace')['ref']
             self.assertEqual(c.retrieve('private')['evidence'],[])
             with self.assertRaises(KeyError):c.hydrate(ref)
+            with self.assertRaises(KeyError):
+                self.core.link(ref, other_ref, 'supports')
         finally:c.close()
     def test_source_hash_tampering_detected(self):
         ref=self.core.capture('original')['ref']
@@ -70,23 +74,27 @@ class CoreTests(Base):
         self.assertNotIn('secret123',self.core.hydrate(ref)['text'])
         self.assertEqual(self.core.hydrate(ref,verbatim=True)['text'],text)
         with self.assertRaises(PermissionError):self.core.dispatch('hydrate',{'ref':ref,'verbatim':True})
-    def test_budget_and_paging(self):
-        ref=self.core.capture('authentication evidence '*2000)['ref']
-        pack=self.core.retrieve('authentication',512)
-        self.assertLessEqual(pack['characters'],512)
-        page=self.core.hydrate(ref,100,100)
-        self.assertEqual(len(page['text']),100);self.assertTrue(page['has_more'])
+    def test_budgeted_evidence_continues_at_reported_offset(self):
+        text = 'authentication notes\n' + ''.join(f'evidence line {i:04d}\n' for i in range(300))
+        ref = self.core.capture(text)['ref']
+        budget = 880
+        pack = self.core.retrieve('authentication', budget)
+        self.assertEqual([entry['ref'] for entry in pack['evidence']], [ref])
+        self.assertEqual(pack['characters'], len(pack['context']))
+        self.assertLessEqual(pack['characters'], budget)
+        evidence = pack['evidence'][0]
+        self.assertTrue(evidence['has_more'])
+        self.assertIn(text[:evidence['end']], pack['context'])
+        offset = evidence['end']
+        page = self.core.hydrate(ref, offset, 100)
+        self.assertEqual(page['text'], text[offset:offset + 100])
+        self.assertTrue(page['has_more'])
     def test_pins_retrieve_unmatched_sources(self):
         ref=self.core.capture('a prior requirement')['ref'];self.core.store.pin(self.core.workspace,ref)
         pack=self.core.retrieve('xyzzy')
         self.assertEqual(pack['evidence'][0]['ref'],ref)
         self.core.store.pin(self.core.workspace,ref,False)
         self.assertEqual(self.core.retrieve('xyzzy')['evidence'],[])
-    def test_source_persistence(self):
-        ref=self.core.capture('retained across processes')['ref']
-        c=Core(self.home,self.workspace)
-        try:self.assertEqual(c.hydrate(ref)['text'],'retained across processes')
-        finally:c.close()
     def test_capture_disabled(self):
         self.core.config['capture_enabled']=False
         self.core.event({'kind':'POST_TOOL','content':'not saved'})
@@ -112,23 +120,20 @@ class CoreTests(Base):
         self.core.link(a,b,'resulted_in')
         pack=self.core.retrieve('authentication')
         self.assertTrue(any(e['ref']==b and e['explicit_graph_neighbor'] for e in pack['evidence']))
-    def test_graph_cross_workspace_link_rejected(self):
-        a=self.core.capture('a')['ref']
-        with self.assertRaises(KeyError):self.core.link(a,'src_unknown','supports')
-    def test_cached_typed_routing(self):
-        ref=self.core.capture('opaque statement with no lexical match')['ref']
-        sha=self.core.store.get(self.core.workspace,ref)['sha256']
-        feature={'question_version':'semantic-memory-v1','source_sha256':sha,
-                 'answers':{'kind':{'probabilities':{'decision':.95,'background':.05}}}}
-        self.core.store.put_feature(ref,feature)
-        evidence=self.core.retrieve('decision')['evidence']
-        self.assertEqual(evidence[0]['ref'],ref)
-        self.assertEqual(evidence[0]['cached_kind_distribution']['decision'],.95)
-    def test_cached_feature_wrong_hash_not_routed(self):
-        ref=self.core.capture('opaque evidence')['ref']
-        self.core.store.put_feature(ref,{'question_version':'semantic-memory-v1','source_sha256':'invalid',
-                                        'answers':{'kind':{'probabilities':{'decision':1}}}})
-        self.assertEqual(self.core.retrieve('decision')['evidence'],[])
+    def test_typed_routing_uses_features_bound_to_source_hash(self):
+        source = self.core.capture('opaque statement with no lexical match')
+        feature = {
+            'question_version': 'semantic-memory-v1',
+            'source_sha256': source['sha256'],
+            'answers': {'kind': {'probabilities': {'decision': .95, 'background': .05}}},
+        }
+        self.core.store.put_feature(source['ref'], feature)
+        evidence = self.core.retrieve('decision')['evidence']
+        self.assertEqual([entry['ref'] for entry in evidence], [source['ref']])
+        self.assertEqual(evidence[0]['cached_kind_distribution']['decision'], .95)
+
+        self.core.store.put_feature(source['ref'], {**feature, 'source_sha256': 'stale'})
+        self.assertEqual(self.core.retrieve('decision')['evidence'], [])
     def test_retrieval_without_opt_in_never_opens_network(self):
         self.core.capture('authentication evidence')
         with patch('urllib.request.build_opener') as opening:
